@@ -640,25 +640,72 @@ class Method:
         default_factory=metadata.Metadata,
     )
 
+    @property
+    def grpc_stub_type(self) -> str:
+        """Return the type of gRPC stub to use."""
+        return '{client}_{server}'.format(
+            client='stream' if self.client_streaming else 'unary',
+            server='stream' if self.server_streaming else 'unary',
+        )
+
+    def _ref_types(self, recursive: bool) -> Sequence[Union[MessageType, EnumType]]:
+        """Return types referenced by this method."""
+        # Begin with the input (request) and output (response) messages.
+        answer: List[Union[MessageType, EnumType]] = [self.input]
+        types: Iterable[Union[MessageType, EnumType]] = (
+            self.input.recursive_field_types if recursive
+            else (
+                f.type
+                for f in self.flattened_fields.values()
+                if f.message or f.enum
+            )
+        )
+        answer.extend(types)
+
+        if not self.void:
+            answer.append(self.client_output)
+            answer.extend(self.client_output.field_types)
+            answer.append(self.client_output_async)
+            answer.extend(self.client_output_async.field_types)
+
+        # If this method has LRO, it is possible (albeit unlikely) that
+        # the LRO messages reside in a different module.
+        if self.lro:
+            answer.append(self.lro.response_type)
+            answer.append(self.lro.metadata_type)
+
+        # If this message paginates its responses, it is possible
+        # that the individual result messages reside in a different module.
+        if self.paged_result_field and self.paged_result_field.message:
+            answer.append(self.paged_result_field.message)
+
+        # Done; return the answer.
+        return tuple(answer)
+
+    @utils.cached_property
+    def legacy_flattened_fields(self) -> Mapping[str, Field]:
+        """Return the legacy flattening interface: top level fields only,
+        required fields first"""
+        required, optional = utils.partition(lambda f: f.required,
+                                             self.input.fields.values())
+        return collections.OrderedDict((f.name, f)
+                                       for f in chain(required, optional))
+
+    @utils.cached_property
+    def flattened_field_to_key(self):
+        return {field.name: key for key, field in self.flattened_fields.items()}
+
+    @utils.cached_property
+    def ref_types(self) -> Sequence[Union[MessageType, EnumType]]:
+        return self._ref_types(True)
+
     def __getattr__(self, name):
         return getattr(self.method_pb, name)
 
-    @utils.cached_property
-    def client_output(self):
-        return self._client_output(enable_asyncio=False)
-
-    @utils.cached_property
-    def client_output_async(self):
-        return self._client_output(enable_asyncio=True)
-
-    def flattened_oneof_fields(self, include_optional=False):
-        oneof_fields = collections.defaultdict(list)
-        for field in self.flattened_fields.values():
-            # Only include proto3 optional oneofs if explicitly looked for.
-            if field.oneof and not field.proto3_optional or include_optional:
-                oneof_fields[field.oneof].append(field)
-
-        return oneof_fields
+    @property
+    def void(self) -> bool:
+        """Return True if this method has no return value, False otherwise."""
+        return self.output.ident.proto == 'google.protobuf.Empty'
 
     def _client_output(self, enable_asyncio: bool):
         """Return the output from the client layer.
@@ -716,23 +763,60 @@ class Method:
         # Return the usual output.
         return self.output
 
+    def with_context(self, *, collisions: FrozenSet[str]) -> 'Method':
+        """Return a derivative of this method with the provided context.
+
+        This method is used to address naming collisions. The returned
+        ``Method`` object aliases module names to avoid naming collisions
+        in the file being written.
+        """
+        maybe_lro = self.lro.with_context(
+            collisions=collisions
+        ) if self.lro else None
+
+        return dataclasses.replace(
+            self,
+            lro=maybe_lro,
+            input=self.input.with_context(collisions=collisions),
+            output=self.output.with_context(collisions=collisions),
+            meta=self.meta.with_context(collisions=collisions),
+        )
+
+    @utils.cached_property
+    def client_output(self):
+        return self._client_output(enable_asyncio=False)
+
     @property
-    def field_headers(self) -> Sequence[str]:
-        """Return the field headers defined for this method."""
-        http = self.options.Extensions[annotations_pb2.http]
+    def ident(self) -> metadata.Address:
+        """Return the identifier data to be used in templates."""
+        return self.meta.address
 
-        pattern = re.compile(r'\{([a-z][\w\d_.]+)=')
+    @utils.cached_property
+    def idempotent(self) -> bool:
+        """Return True if we know this method is idempotent, False otherwise.
 
-        potential_verbs = [
-            http.get,
-            http.put,
-            http.post,
-            http.delete,
-            http.patch,
-            http.custom.path,
-        ]
+        Note: We are intentionally conservative here. It is far less bad
+        to falsely believe an idempotent method is non-idempotent than
+        the converse.
+        """
+        return bool(self.options.Extensions[annotations_pb2.http].get)
 
-        return next((tuple(pattern.findall(verb)) for verb in potential_verbs if verb), ())
+    @utils.cached_property
+    def flat_ref_types(self) -> Sequence[Union[MessageType, EnumType]]:
+        return self._ref_types(False)
+
+    def flattened_oneof_fields(self, include_optional=False):
+        oneof_fields = collections.defaultdict(list)
+        for field in self.flattened_fields.values():
+            # Only include proto3 optional oneofs if explicitly looked for.
+            if field.oneof and not field.proto3_optional or include_optional:
+                oneof_fields[field.oneof].append(field)
+
+        return oneof_fields
+
+    @utils.cached_property
+    def client_output_async(self):
+        return self._client_output(enable_asyncio=True)
 
     @utils.cached_property
     def flattened_fields(self) -> Mapping[str, Field]:
@@ -762,41 +846,23 @@ class Method:
 
         return answer
 
-    @utils.cached_property
-    def flattened_field_to_key(self):
-        return {field.name: key for key, field in self.flattened_fields.items()}
-
-    @utils.cached_property
-    def legacy_flattened_fields(self) -> Mapping[str, Field]:
-        """Return the legacy flattening interface: top level fields only,
-        required fields first"""
-        required, optional = utils.partition(lambda f: f.required,
-                                             self.input.fields.values())
-        return collections.OrderedDict((f.name, f)
-                                       for f in chain(required, optional))
-
     @property
-    def grpc_stub_type(self) -> str:
-        """Return the type of gRPC stub to use."""
-        return '{client}_{server}'.format(
-            client='stream' if self.client_streaming else 'unary',
-            server='stream' if self.server_streaming else 'unary',
-        )
+    def field_headers(self) -> Sequence[str]:
+        """Return the field headers defined for this method."""
+        http = self.options.Extensions[annotations_pb2.http]
 
-    @utils.cached_property
-    def idempotent(self) -> bool:
-        """Return True if we know this method is idempotent, False otherwise.
+        pattern = re.compile(r'\{([a-z][\w\d_.]+)=')
 
-        Note: We are intentionally conservative here. It is far less bad
-        to falsely believe an idempotent method is non-idempotent than
-        the converse.
-        """
-        return bool(self.options.Extensions[annotations_pb2.http].get)
+        potential_verbs = [
+            http.get,
+            http.put,
+            http.post,
+            http.delete,
+            http.patch,
+            http.custom.path,
+        ]
 
-    @property
-    def ident(self) -> metadata.Address:
-        """Return the identifier data to be used in templates."""
-        return self.meta.address
+        return next((tuple(pattern.findall(verb)) for verb in potential_verbs if verb), ())
 
     @utils.cached_property
     def paged_result_field(self) -> Optional[Field]:
@@ -817,72 +883,6 @@ class Method:
 
         # We found no repeated fields. Return None.
         return None
-
-    @utils.cached_property
-    def ref_types(self) -> Sequence[Union[MessageType, EnumType]]:
-        return self._ref_types(True)
-
-    @utils.cached_property
-    def flat_ref_types(self) -> Sequence[Union[MessageType, EnumType]]:
-        return self._ref_types(False)
-
-    def _ref_types(self, recursive: bool) -> Sequence[Union[MessageType, EnumType]]:
-        """Return types referenced by this method."""
-        # Begin with the input (request) and output (response) messages.
-        answer: List[Union[MessageType, EnumType]] = [self.input]
-        types: Iterable[Union[MessageType, EnumType]] = (
-            self.input.recursive_field_types if recursive
-            else (
-                f.type
-                for f in self.flattened_fields.values()
-                if f.message or f.enum
-            )
-        )
-        answer.extend(types)
-
-        if not self.void:
-            answer.append(self.client_output)
-            answer.extend(self.client_output.field_types)
-            answer.append(self.client_output_async)
-            answer.extend(self.client_output_async.field_types)
-
-        # If this method has LRO, it is possible (albeit unlikely) that
-        # the LRO messages reside in a different module.
-        if self.lro:
-            answer.append(self.lro.response_type)
-            answer.append(self.lro.metadata_type)
-
-        # If this message paginates its responses, it is possible
-        # that the individual result messages reside in a different module.
-        if self.paged_result_field and self.paged_result_field.message:
-            answer.append(self.paged_result_field.message)
-
-        # Done; return the answer.
-        return tuple(answer)
-
-    @property
-    def void(self) -> bool:
-        """Return True if this method has no return value, False otherwise."""
-        return self.output.ident.proto == 'google.protobuf.Empty'
-
-    def with_context(self, *, collisions: FrozenSet[str]) -> 'Method':
-        """Return a derivative of this method with the provided context.
-
-        This method is used to address naming collisions. The returned
-        ``Method`` object aliases module names to avoid naming collisions
-        in the file being written.
-        """
-        maybe_lro = self.lro.with_context(
-            collisions=collisions
-        ) if self.lro else None
-
-        return dataclasses.replace(
-            self,
-            lro=maybe_lro,
-            input=self.input.with_context(collisions=collisions),
-            output=self.output.with_context(collisions=collisions),
-            meta=self.meta.with_context(collisions=collisions),
-        )
 
 
 @dataclasses.dataclass(frozen=True)
