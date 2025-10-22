@@ -629,6 +629,27 @@ class _ProtoBuilder:
                     address: metadata.Address, path: Tuple[int, ...],
                     oneofs: Optional[Dict[str, wrappers.Oneof]] = None
                     ) -> Dict[str, wrappers.Field]:
+
+        # Done; return the answer.
+        return answer
+        for i, field_pb in enumerate(field_pbs):
+            is_oneof = oneofs and field_pb.HasField('oneof_index')
+            oneof_name = nth(
+                (oneofs or {}).keys(),
+                field_pb.oneof_index
+            ) if is_oneof else None
+
+            field = wrappers.Field(
+                field_pb=field_pb,
+                enum=self.api_enums.get(field_pb.type_name.lstrip('.')),
+                message=self.api_messages.get(field_pb.type_name.lstrip('.')),
+                meta=metadata.Metadata(
+                    address=address.child(field_pb.name, path + (i,)),
+                    documentation=self.docs.get(path + (i,), self.EMPTY),
+                ),
+                oneof=oneof_name,
+            )
+            answer[field.name] = field
         """Return a dictionary of wrapped fields for the given message.
 
         Args:
@@ -654,27 +675,6 @@ class _ProtoBuilder:
         # first) and this will be None. This case is addressed in the
         # `_load_message` method.
         answer: Dict[str, wrappers.Field] = collections.OrderedDict()
-        for i, field_pb in enumerate(field_pbs):
-            is_oneof = oneofs and field_pb.HasField('oneof_index')
-            oneof_name = nth(
-                (oneofs or {}).keys(),
-                field_pb.oneof_index
-            ) if is_oneof else None
-
-            field = wrappers.Field(
-                field_pb=field_pb,
-                enum=self.api_enums.get(field_pb.type_name.lstrip('.')),
-                message=self.api_messages.get(field_pb.type_name.lstrip('.')),
-                meta=metadata.Metadata(
-                    address=address.child(field_pb.name, path + (i,)),
-                    documentation=self.docs.get(path + (i,), self.EMPTY),
-                ),
-                oneof=oneof_name,
-            )
-            answer[field.name] = field
-
-        # Done; return the answer.
-        return answer
 
     def _get_retry_and_timeout(
         self,
