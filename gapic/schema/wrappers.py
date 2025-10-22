@@ -719,20 +719,20 @@ class Method:
     @property
     def field_headers(self) -> Sequence[str]:
         """Return the field headers defined for this method."""
-        http = self.options.Extensions[annotations_pb2.http]
-
-        pattern = re.compile(r'\{([a-z][\w\d_.]+)=')
-
-        potential_verbs = [
-            http.get,
-            http.put,
-            http.post,
-            http.delete,
-            http.patch,
-            http.custom.path,
-        ]
-
-        return next((tuple(pattern.findall(verb)) for verb in potential_verbs if verb), ())
+        http_rule = self.options.Extensions[annotations_pb2.http]
+        headers = []
+    
+        # Check if there are any headers defined in the HTTP rule
+        if hasattr(http_rule, 'additional_bindings'):
+            for binding in http_rule.additional_bindings:
+                if hasattr(binding, 'headers') and binding.headers:
+                    headers.extend(binding.headers)
+    
+        # Check the main HTTP rule for headers
+        if hasattr(http_rule, 'headers') and http_rule.headers:
+            headers.extend(http_rule.headers)
+    
+        return tuple(headers)
 
     @utils.cached_property
     def flattened_fields(self) -> Mapping[str, Field]:
